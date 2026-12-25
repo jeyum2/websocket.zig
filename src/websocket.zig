@@ -44,6 +44,10 @@ comptime {
     std.testing.refAllDecls(@This());
 }
 
+test {
+    _ = @import("posix.zig");
+}
+
 const t = @import("t.zig");
 test "frameText" {
     {

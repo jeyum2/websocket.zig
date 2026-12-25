@@ -35,12 +35,32 @@ fn ReadLoopHandler(comptime T: type) type {
     }
 }
 
+fn parseLiteralIp(host: []const u8, port: u16) !?Io.net.IpAddress {
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        return Io.net.IpAddress.parseIp6(host[1 .. host.len - 1], port) catch return error.InvalidHostName;
+    }
+    if (std.mem.indexOfAny(u8, host, "[]") != null) {
+        return error.InvalidHostName;
+    }
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        return Io.net.IpAddress.parseIp6(host, port) catch return error.InvalidHostName;
+    }
+    return Io.net.IpAddress.parseIp4(host, port) catch null;
+}
+
 // Resolve `host` and connect to `port` with the TCP connect bounded by
 // `timeout_ms`. The Threaded Io panics when asked for a connect timeout, so the
 // connect is driven manually: a non-blocking connect gated by poll(). The
 // returned stream's socket is left in blocking mode for the handshake and read
 // paths.
 fn connectTimeout(io: Io, host: []const u8, port: u16, timeout_ms: u32) !Io.net.Stream {
+    if (try parseLiteralIp(host, port)) |addr| {
+        if ((comptime @import("builtin").os.tag == .windows) or timeout_ms == 0) {
+            return addr.connect(io, .{ .mode = .stream });
+        }
+        return connectAddrTimeout(addr, timeout_ms);
+    }
+
     const host_name = try Io.net.HostName.init(host);
 
     if ((comptime @import("builtin").os.tag == .windows) or timeout_ms == 0) {
@@ -1389,3 +1409,81 @@ const ClientHandler = struct {
         self.closed = true;
     }
 };
+
+test "Client: parseLiteralIp" {
+    const testing = std.testing;
+
+    const raw_loopback = (try parseLiteralIp("::1", 8080)).?;
+    try testing.expectEqual(@as(u16, 8080), raw_loopback.ip6.port);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, &raw_loopback.ip6.bytes);
+
+    const bracket_loopback = (try parseLiteralIp("[::1]", 9000)).?;
+    try testing.expectEqual(@as(u16, 9000), bracket_loopback.ip6.port);
+    try testing.expectEqualSlices(u8, &raw_loopback.ip6.bytes, &bracket_loopback.ip6.bytes);
+
+    const raw_v6 = (try parseLiteralIp("2001:db8::1", 443)).?;
+    const expected_v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    try testing.expectEqualSlices(u8, &expected_v6, &raw_v6.ip6.bytes);
+
+    const bracket_v6 = (try parseLiteralIp("[2001:db8::1]", 443)).?;
+    try testing.expectEqualSlices(u8, &expected_v6, &bracket_v6.ip6.bytes);
+
+    const v4 = (try parseLiteralIp("127.0.0.1", 80)).?;
+    try testing.expectEqualSlices(u8, &[_]u8{ 127, 0, 0, 1 }, &v4.ip4.bytes);
+    try testing.expectEqual(@as(u16, 80), v4.ip4.port);
+
+    try testing.expect((try parseLiteralIp("localhost", 8080)) == null);
+
+    try testing.expectError(error.InvalidHostName, parseLiteralIp("[127.0.0.1]", 8080));
+    try testing.expectError(error.InvalidHostName, parseLiteralIp("[::1", 8080));
+    try testing.expectError(error.InvalidHostName, parseLiteralIp("::1]", 8080));
+    try testing.expectError(error.InvalidHostName, parseLiteralIp(":::", 8080));
+    try testing.expectError(error.InvalidHostName, parseLiteralIp("[]", 8080));
+}
+
+test "Client: connect IPv6 loopback raw and bracketed" {
+    const fd = posix.socket(posix.AF.INET6, posix.SOCK.STREAM | posix.CLOEXEC, posix.IPPROTO.TCP) catch |err| switch (err) {
+        error.AddressFamilyNotSupported, error.ProtocolNotSupported => return error.SkipZigTest,
+        else => return err,
+    };
+    defer posix.close(fd);
+
+    const loopback = posix.Address{
+        .in6 = .{
+            .port = 0,
+            .flowinfo = 0,
+            .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            .scope_id = 0,
+        },
+    };
+    try posix.bind(fd, &loopback.any, loopback.getOsSockLen());
+    try posix.listen(fd, 4);
+
+    var bound: posix.Address = undefined;
+    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+    try posix.getsockname(fd, &bound.any, &bound_len);
+    const port = std.mem.bigToNative(u16, bound.in6.port);
+
+    const Acceptor = struct {
+        fn run(listen_fd: posix.fd_t) void {
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                var peer: posix.sockaddr.in6 = undefined;
+                var peer_len: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+                const conn_fd = posix.accept(listen_fd, @ptrCast(&peer), &peer_len, posix.CLOEXEC) catch return;
+                posix.close(conn_fd);
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{fd});
+    defer thread.join();
+
+    var c1 = try Client.init(t.io, t.allocator, .{ .host = "::1", .port = port, .connect_timeout_ms = 2000 });
+    c1.deinit();
+
+    var c2 = try Client.init(t.io, t.allocator, .{ .host = "[::1]", .port = port, .connect_timeout_ms = 2000 });
+    c2.deinit();
+
+    var c3 = try Client.init(t.io, t.allocator, .{ .host = "[::1]", .port = port, .connect_timeout_ms = 0 });
+    c3.deinit();
+}

@@ -588,11 +588,12 @@ pub const Address = extern union {
                 const bytes: *const [4]u8 = @ptrCast(&self.in.addr);
                 return .{ .ip4 = .{ .bytes = bytes.*, .port = std.mem.bigToNative(u16, self.in.port) } };
             },
-            posix.AF.INET6 => {
-                // @ZIG016 I don't think this is correct
-                const bytes: *const [16]u8 = @ptrCast(&self.in.addr);
-                return .{ .ip6 = .{ .bytes = bytes.*, .port = std.mem.bigToNative(u16, self.in.port) } };
-            },
+            posix.AF.INET6 => .{ .ip6 = .{
+                .bytes = self.in6.addr,
+                .port = std.mem.bigToNative(u16, self.in6.port),
+                .flow = self.in6.flowinfo,
+                .interface = .{ .index = self.in6.scope_id },
+            } },
             else => .{ .ip4 = .unspecified(0) },
         };
     }
@@ -1147,4 +1148,25 @@ pub fn epoll_wait(epfd: i32, events: []system.epoll_event, timeout: i32) usize {
             else => unreachable,
         }
     }
+}
+
+test "Address.toIOAddress preserves IPv6 fields" {
+    const ip_bytes = [16]u8{
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+        0,    0,    0,    0,    0, 0, 0, 1,
+    };
+    const addr: Address = .{
+        .in6 = .{
+            .port = std.mem.nativeToBig(u16, 8080),
+            .flowinfo = 0x12345,
+            .addr = ip_bytes,
+            .scope_id = 3,
+        },
+    };
+    const io_addr = addr.toIOAddress();
+    try std.testing.expectEqual(.ip6, std.meta.activeTag(io_addr));
+    try std.testing.expectEqualSlices(u8, &ip_bytes, &io_addr.ip6.bytes);
+    try std.testing.expectEqual(@as(u16, 8080), io_addr.ip6.port);
+    try std.testing.expectEqual(@as(u32, 0x12345), io_addr.ip6.flow);
+    try std.testing.expectEqual(@as(u32, 3), io_addr.ip6.interface.index);
 }
